@@ -1,69 +1,45 @@
-import numpy as np
-from src.estimation_utils import (
-    get_inliers_ransac,
-)
-from utils.visualization_utils import visualize_feature_matches, visualize_epipolar_lines
+"""Geometric verification of the matches in every image pair."""
 import logging
+from dataclasses import dataclass
 
-def estimate_fundamental_matrices(
-    feature_x, feature_y, feature_flag, num_images, output_path, images, logger=None
-):
-    if logger is None:
-        logger = logging.getLogger(__name__)
+import numpy as np
 
-    filtered_feature_flag = np.zeros_like(feature_flag)
-    f_matrices = np.empty((num_images, num_images), dtype=object)
+from src.estimation_utils import ransac_fundamental, sampson_distance
 
-    for i in range(num_images - 1):
-        for j in range(i + 1, num_images):
-            idx = np.where(feature_flag[:, i] & feature_flag[:, j])
-            pts1 = np.hstack(
-                (
-                    feature_x[idx, i].reshape(-1, 1),
-                    feature_y[idx, i].reshape(-1, 1),
-                )
-            )
-            pts2 = np.hstack(
-                (
-                    feature_x[idx, j].reshape(-1, 1),
-                    feature_y[idx, j].reshape(-1, 1),
-                )
-            )
-            idx = np.array(idx).reshape(-1)
+logger = logging.getLogger(__name__)
 
-            if len(idx) > 8:
-                F_inliers, inliers_idx = get_inliers_ransac(pts1, pts2, idx, logger=logger)
-                logger.info(
-                    f"Between Images {i+1} and {j+1}, Inliers: {len(inliers_idx)} / {len(idx)}"
-                )
-                f_matrices[i, j] = F_inliers
-                filtered_feature_flag[idx[inliers_idx], j] = 1
-                filtered_feature_flag[idx[inliers_idx], i] = 1
 
-                # Visualize feature matches
-                visualize_feature_matches(
-                    images[i],
-                    images[j],
-                    pts1[inliers_idx],
-                    pts2[inliers_idx],
-                    output_path,
-                    i,
-                    j,
-                    logger=logger,
-                )
+@dataclass
+class VerifiedPair:
+    F: np.ndarray
+    pts1: np.ndarray
+    pts2: np.ndarray
 
-                # Visualize epipolar lines
-                visualize_feature_matches(
-                    images[i],
-                    images[j],
-                    pts1[inliers_idx],
-                    pts2[inliers_idx],
-                    output_path,
-                    i,
-                    j,
-                    logger=logger,
-                )
-            else:
-                logger.warning(f"Not enough points between images {i+1} and {j+1}")
 
-    return filtered_feature_flag, f_matrices
+def one_to_one(pts1, pts2, cost):
+    """Indices of the cheapest matches that use every keypoint at most once."""
+    used1, used2, keep = set(), set(), []
+    for k in np.argsort(cost, kind="stable"):
+        a, b = tuple(pts1[k]), tuple(pts2[k])
+        if a not in used1 and b not in used2:
+            used1.add(a)
+            used2.add(b)
+            keep.append(k)
+    return np.sort(np.array(keep, dtype=int))
+
+
+def verify_matches(matches, rng, threshold=1.5, min_inliers=20):
+    """Fit F to each pair and keep its inliers. Pairs with too few are dropped."""
+    verified = {}
+    for (i, j), (pts1, pts2) in matches.items():
+        F, mask = ransac_fundamental(pts1, pts2, rng, threshold)
+        inliers1, inliers2 = pts1[mask], pts2[mask]
+        if F is not None:
+            keep = one_to_one(inliers1, inliers2, sampson_distance(inliers1, inliers2, F))
+            inliers1, inliers2 = inliers1[keep], inliers2[keep]
+        accepted = len(inliers1) >= min_inliers
+        logger.info("Images %d-%d: %d of %d matches verified%s", i + 1, j + 1,
+                    len(inliers1), len(pts1), "" if accepted else " (pair dropped)")
+        if accepted:
+            verified[i, j] = VerifiedPair(F, inliers1, inliers2)
+    return verified

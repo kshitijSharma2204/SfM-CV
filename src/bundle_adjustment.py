@@ -1,109 +1,68 @@
-import numpy as np
-from scipy.sparse import lil_matrix
-from scipy.optimize import least_squares
-from src.build_visibility_matrix import get_camera_point_indices, get_2d_points
-from utils.logging_utils import log_time
-import logging
+"""Joint refinement of camera poses and 3D points."""
 import cv2
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.sparse import csr_matrix
 
-@log_time
-def bundle_adjustment(
-    X_index,
-    visibility_matrix,
-    X_all,
-    X_found,
-    feature_x,
-    feature_y,
-    filtered_feature_flag,
-    R_set,
-    C_set,
-    K,
-    nCam,
-    logger=None,
-):
-    if logger is None:
-        logger = logging.getLogger(__name__)
 
-    number_of_cam = nCam + 1
-    points_3d = X_all[X_index]
-    points_2d = get_2d_points(X_index, visibility_matrix, feature_x, feature_y)
+def bundle_adjustment(K, poses, X, camera_indices, point_indices, observations,
+                      loss_scale=1.0, max_evaluations=60):
+    """Minimize the reprojection error with a robust soft-L1 loss.
 
-    camera_params = []
-    for i in range(number_of_cam):
-        R = R_set[i]
-        C = C_set[i].flatten()
-        rvec, _ = cv2.Rodrigues(R)
-        params = np.hstack((rvec.flatten(), C))
-        camera_params.append(params)
-    camera_params = np.array(camera_params).reshape(-1)
+    poses is a list of (R, C). The first camera is held fixed, which pins down the
+    position and orientation of the reconstruction. Overall scale stays free
+    because it does not affect the error. Returns (poses, X).
+    """
+    x0 = np.hstack([np.hstack((cv2.Rodrigues(R)[0].ravel(), np.ravel(C))) for R, C in poses[1:]]
+                   + [X.ravel()])
+    args = (K, poses[0], len(poses), camera_indices, point_indices, observations)
+    result = least_squares(residuals, x0, jac=jacobian, args=args, method="trf",
+                           x_scale="jac", loss="soft_l1", f_scale=loss_scale,
+                           ftol=1e-6, xtol=1e-8, max_nfev=max_evaluations)
+    rotations, centers, X, _ = unpack(result.x, poses[0], len(poses))
+    return list(zip(rotations, centers)), X
 
-    x0 = np.hstack((camera_params, points_3d.flatten()))
-    n_cameras = number_of_cam
-    n_points = points_3d.shape[0]
 
-    camera_indices, point_indices = get_camera_point_indices(visibility_matrix)
+def unpack(params, fixed_pose, n_cameras):
+    """Rotations, centres, points and dR/drvec (M, 3, 3, 3) from the parameters."""
+    split = 6 * (n_cameras - 1)
+    rotations, centers = [fixed_pose[0]], [np.ravel(fixed_pose[1])]
+    derivatives = [np.zeros((3, 3, 3))]
+    for camera in params[:split].reshape(-1, 6):
+        R, dR = cv2.Rodrigues(camera[:3])
+        rotations.append(R)
+        centers.append(camera[3:])
+        derivatives.append(dR.reshape(3, 3, 3))
+    return np.array(rotations), np.array(centers), params[split:].reshape(-1, 3), np.array(derivatives)
 
-    A = bundle_adjustment_sparsity(n_cameras, n_points, camera_indices, point_indices)
-    res = least_squares(
-        bundle_adjustment_func,
-        x0,
-        jac_sparsity=A,
-        verbose=2,
-        x_scale='jac',
-        ftol=1e-4,
-        method='trf',
-        args=(n_cameras, n_points, camera_indices, point_indices, points_2d, K)
-    )
 
-    x = res.x
-    camera_params = x[:n_cameras * 6].reshape((n_cameras, 6))
-    points_3d = x[n_cameras * 6:].reshape((n_points, 3))
+def residuals(params, K, fixed_pose, n_cameras, camera_indices, point_indices, observations):
+    R, C, X, _ = unpack(params, fixed_pose, n_cameras)
+    offset = X[point_indices] - C[camera_indices]
+    x = np.einsum("nij,nj->ni", K @ R[camera_indices], offset)
+    return (x[:, :2] / x[:, 2:] - observations).ravel()
 
-    # Update camera poses
-    R_set_new = []
-    C_set_new = []
-    for params in camera_params:
-        rvec = params[:3]
-        C = params[3:].reshape(3, 1)
-        R, _ = cv2.Rodrigues(rvec)
-        R_set_new.append(R)
-        C_set_new.append(C)
 
-    # Update 3D points
-    X_all_new = X_all.copy()
-    X_all_new[X_index] = points_3d
+def jacobian(params, K, fixed_pose, n_cameras, camera_indices, point_indices, observations):
+    """Analytic sparse Jacobian: each residual depends on one camera and one point."""
+    R, C, X, dR = unpack(params, fixed_pose, n_cameras)
+    n = len(observations)
+    offset = X[point_indices] - C[camera_indices]
+    KR = K @ R[camera_indices]
+    x = np.einsum("nij,nj->ni", KR, offset)
 
-    return R_set_new, C_set_new, X_all_new
+    # d(pixel) / d(homogeneous image point)
+    dpixel = np.zeros((n, 2, 3))
+    dpixel[:, 0, 0] = dpixel[:, 1, 1] = 1 / x[:, 2]
+    dpixel[:, :, 2] = -x[:, :2] / x[:, 2:] ** 2
 
-def bundle_adjustment_func(params, n_cameras, n_points, camera_indices, point_indices, points_2d, K):
-    camera_params = params[:n_cameras * 6].reshape((n_cameras, 6))
-    points_3d = params[n_cameras * 6:].reshape((n_points, 3))
-    points_proj = project(points_3d[point_indices], camera_params[camera_indices], K)
-    return (points_proj - points_2d).ravel()
+    d_point = dpixel @ KR
+    d_rotation = dpixel @ K @ np.einsum("nkij,nj->nik", dR[camera_indices], offset)
+    blocks = np.concatenate((d_rotation, -d_point, d_point), axis=2)
 
-def project(points_3d, camera_params, K):
-    points_proj = []
-    for point, params in zip(points_3d, camera_params):
-        rvec = params[:3]
-        tvec = params[3:]
-        R, _ = cv2.Rodrigues(rvec)
-        point_proj = (K @ (R @ point.reshape(3, 1) + tvec.reshape(3, 1))).flatten()
-        point_proj /= point_proj[2]
-        points_proj.append(point_proj[:2])
-    return np.array(points_proj)
-
-def bundle_adjustment_sparsity(n_cameras, n_points, camera_indices, point_indices):
-    m = camera_indices.size * 2
-    n = n_cameras * 6 + n_points * 3
-    A = lil_matrix((m, n), dtype=int)
-
-    i = np.arange(camera_indices.size)
-    for s in range(6):
-        A[2 * i, camera_indices * 6 + s] = 1
-        A[2 * i + 1, camera_indices * 6 + s] = 1
-
-    for s in range(3):
-        A[2 * i, n_cameras * 6 + point_indices * 3 + s] = 1
-        A[2 * i + 1, n_cameras * 6 + point_indices * 3 + s] = 1
-
-    return A
+    columns = np.hstack((6 * (camera_indices[:, None] - 1) + np.arange(6),
+                         6 * (n_cameras - 1) + 3 * point_indices[:, None] + np.arange(3)))
+    rows = np.broadcast_to(np.arange(2 * n).reshape(n, 2, 1), blocks.shape)
+    columns = np.broadcast_to(columns[:, None, :], blocks.shape)
+    free = columns >= 0  # the fixed camera has no parameters
+    return csr_matrix((blocks[free], (rows[free], columns[free])), shape=(2 * n, len(params)))

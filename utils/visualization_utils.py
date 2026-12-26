@@ -1,124 +1,118 @@
+"""Figures for checking each stage. Image indices are zero-based, file names one-based."""
 import os
+
 import cv2
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import logging
 
-def visualize_feature_matches(img1, img2, pts1, pts2, output_path, img1_idx, img2_idx, logger=None):
-    if logger:
-        logger.info(f"Visualizing feature matches between images {img1_idx+1} and {img2_idx+1}")
+from src.geometry import project
 
-    # Draw matches
-    img_matches = cv2.hconcat([img1, img2])
-    for pt1, pt2 in zip(pts1, pts2):
-        pt1 = tuple(map(int, pt1))
-        pt2 = (int(pt2[0] + img1.shape[1]), int(pt2[1]))
-        cv2.circle(img_matches, pt1, 5, (0, 255, 0), -1)
-        cv2.circle(img_matches, pt2, 5, (0, 255, 0), -1)
-        cv2.line(img_matches, pt1, pt2, (255, 0, 0), 1)
-
-    output_file = os.path.join(output_path, f"feature_matches_{img1_idx+1}_{img2_idx+1}.png")
-    cv2.imwrite(output_file, img_matches)
-    if logger:
-        logger.info(f"Saved feature matches visualization: {output_file}")
-
-def visualize_epipolar_lines(img1, img2, pts1, pts2, F, output_path, img1_idx, img2_idx, logger=None):
-    if logger:
-        logger.info(f"Visualizing epipolar lines between images {img1_idx+1} and {img2_idx+1}")
-
-    def draw_epipolar_lines(img, lines, pts):
-        _, c = img.shape[:2]
-        img_epilines = img.copy()
-        for line, pt in zip(lines, pts):
-            x0, y0 = map(int, [0, -line[2] / line[1]])
-            x1, y1 = map(int, [c, -(line[2] + line[0] * c) / line[1]])
-            pt = tuple(map(int, pt))
-            color = tuple(np.random.randint(0, 255, 3).tolist())
-            cv2.line(img_epilines, (x0, y0), (x1, y1), color, 1)
-            cv2.circle(img_epilines, pt, 5, color, -1)
-        return img_epilines
-
-    lines1 = cv2.computeCorrespondEpilines(pts2.reshape(-1, 1, 2), 2, F).reshape(-1, 3)
-    img1_epilines = draw_epipolar_lines(img1, lines1, pts1)
-
-    lines2 = cv2.computeCorrespondEpilines(pts1.reshape(-1, 1, 2), 1, F).reshape(-1, 3)
-    img2_epilines = draw_epipolar_lines(img2, lines2, pts2)
-
-    combined_img = cv2.hconcat([img1_epilines, img2_epilines])
-    output_file = os.path.join(output_path, f"epipolar_lines_{img1_idx+1}_{img2_idx+1}.png")
-    cv2.imwrite(output_file, combined_img)
-    if logger:
-        logger.info(f"Saved epipolar lines visualization: {output_file}")
-
-def visualize_camera_poses(C_set, R_set, X, output_path, logger=None):
-    if logger:
-        logger.info("Visualizing camera poses and 3D points")
-
-    fig = plt.figure()
-    ax = fig.add_subplot(111, projection='3d')
-    ax.scatter(X[:, 0], X[:, 1], X[:, 2], marker='.', s=1)
-
-    for i, (C, R) in enumerate(zip(C_set, R_set)):
-        ax.scatter(C[0], C[1], C[2], marker='o', s=50, label=f"Camera {i+1}")
-        # Draw orientation arrow based on rotation matrix
-        arrow = R @ np.array([0.1, 0, 0])  # X-axis direction in camera frame
-        ax.quiver(C[0], C[1], C[2], arrow[0], arrow[1], arrow[2], color="r")
-
-    ax.set_xlabel("X")
-    ax.set_ylabel("Y")
-    ax.set_zlabel("Z")
-    ax.legend()
-
-    output_file = os.path.join(output_path, "camera_poses.png")
-    plt.savefig(output_file)
-    if logger:
-        logger.info(f"Saved camera poses visualization: {output_file}")
-
-def visualize_point_cloud(X, output_path, step="final", logger=None):
-    if logger:
-        logger.info(f"Visualizing 3D point cloud at {step} step")
-
-    fig = plt.figure()
-    ax = fig.add_subplot(111, projection='3d')
-    ax.scatter(X[:, 0], X[:, 1], X[:, 2], marker='.', s=1)
-    ax.set_xlabel("X")
-    ax.set_ylabel("Y")
-    ax.set_zlabel("Z")
-
-    output_file = os.path.join(output_path, f"point_cloud_{step}.png")
-    plt.savefig(output_file)
-    if logger:
-        logger.info(f"Saved 3D point cloud visualization: {output_file}")
+COLORS = [tuple(int(255 * c) for c in plt.get_cmap("hsv")(h)[:3]) for h in np.linspace(0, 1, 24, endpoint=False)]
 
 
-def visualize_reprojection_errors(img, pts2D, pts3D, K, R, C, output_path, img_idx, logger=None):
-    if logger:
-        logger.info(f"Visualizing reprojection errors for image {img_idx+1}")
+def spread_sample(pts, count):
+    """Up to ``count`` indices spread evenly across the image from left to right."""
+    order = np.argsort(pts[:, 0], kind="stable")
+    return order[np.linspace(0, len(order) - 1, min(count, len(order))).astype(int)]
 
-    # Ensure C is a column vector
-    C = C.reshape(3, 1)
 
-    # Compute the projection matrix P = K * [R | -R * C]
-    P = K @ R @ np.hstack((np.identity(3), -C))
+def to_pixel(point):
+    return tuple(int(v) for v in np.clip(np.rint(point), -10**6, 10**6))
 
-    # Convert pts3D to homogeneous coordinates (N x 4)
-    pts3D_homogeneous = np.hstack((pts3D, np.ones((pts3D.shape[0], 1))))
 
-    # Project 3D points to 2D (resulting shape: N x 3)
-    pts_reproj_homogeneous = (P @ pts3D_homogeneous.T).T
+def draw_matches(image1, image2, pts1, pts2, path, count=120):
+    canvas = cv2.hconcat([image1, image2])
+    offset = np.array([image1.shape[1], 0])
+    for n, k in enumerate(spread_sample(pts1, count)):
+        color, a, b = COLORS[n % len(COLORS)], to_pixel(pts1[k]), to_pixel(pts2[k] + offset)
+        cv2.line(canvas, a, b, color, 1, cv2.LINE_AA)
+        cv2.circle(canvas, a, 3, color, -1, cv2.LINE_AA)
+        cv2.circle(canvas, b, 3, color, -1, cv2.LINE_AA)
+    cv2.imwrite(path, canvas)
 
-    # Normalize to get 2D points
-    pts_reproj_2D = pts_reproj_homogeneous[:, :2] / pts_reproj_homogeneous[:, 2, np.newaxis]
 
-    img_errors = img.copy()
-    for pt2D, pt_reproj in zip(pts2D, pts_reproj_2D):
-        pt2D = tuple(map(int, pt2D))
-        pt_reproj = tuple(map(int, pt_reproj))
-        cv2.circle(img_errors, pt2D, 5, (0, 255, 0), -1)  # Original point in green
-        cv2.circle(img_errors, pt_reproj, 5, (0, 0, 255), -1)  # Reprojected point in red
-        cv2.line(img_errors, pt2D, pt_reproj, (255, 0, 0), 1)
+def draw_epipolar_lines(image1, image2, pts1, pts2, F, path, count=20):
+    """Each point should lie on the line of the same colour."""
+    sample = spread_sample(pts1, count)
+    panels = []
+    for image, pts, others, which in ((image1, pts1, pts2, 2), (image2, pts2, pts1, 1)):
+        image = image.copy()
+        width = image.shape[1]
+        lines = cv2.computeCorrespondEpilines(others[sample].reshape(-1, 1, 2), which, F)
+        for n, (k, (a, b, c)) in enumerate(zip(sample, lines.reshape(-1, 3))):
+            color = COLORS[n % len(COLORS)]
+            if abs(b) > 1e-9:
+                cv2.line(image, to_pixel((0, -c / b)), to_pixel((width, -(c + a * width) / b)),
+                         color, 1, cv2.LINE_AA)
+            cv2.circle(image, to_pixel(pts[k]), 4, color, -1, cv2.LINE_AA)
+        panels.append(image)
+    cv2.imwrite(path, cv2.hconcat(panels))
 
-    output_file = os.path.join(output_path, f"reprojection_errors_{img_idx+1}.png")
-    cv2.imwrite(output_file, img_errors)
-    if logger:
-        logger.info(f"Saved reprojection error visualization: {output_file}")
+
+def draw_reprojections(image, pts, X, K, R, C, path, magnify=10):
+    """Observations in green, with the error as a red line drawn ``magnify`` times too long."""
+    canvas = image.copy()
+    for observed, projected in zip(pts, project(K, R, C, X)):
+        tip = observed + magnify * (projected - observed)
+        cv2.line(canvas, to_pixel(observed), to_pixel(tip), (0, 0, 255), 1, cv2.LINE_AA)
+        cv2.circle(canvas, to_pixel(observed), 2, (0, 255, 0), -1, cv2.LINE_AA)
+    cv2.imwrite(path, canvas)
+
+
+def plot_reconstruction(X, colors, poses, K, image_size, path):
+    """The coloured points and the camera frustums, seen from above and at an angle."""
+    # Cameras look along +Z with Y pointing down; plot Z as depth and -Y as up.
+    def to_plot(P):
+        P = np.atleast_2d(P)
+        return P[:, 0], P[:, 2], -P[:, 1]
+
+    centers = np.array([C for _, C in poses.values()])
+    # Leave out the few distant background points, which would shrink everything else.
+    distance = np.linalg.norm(X - np.median(X, axis=0), axis=1)
+    shown = distance < 3 * np.median(distance)
+    everything = np.vstack((X[shown], centers))
+    size = 0.3 * np.median(distance)
+    w, h = image_size
+    corners = np.array([[0, 0, 1], [w, 0, 1], [w, h, 1], [0, h, 1]]) @ np.linalg.inv(K).T * size
+    cmap = plt.get_cmap("tab10")
+
+    fig = plt.figure(figsize=(14, 7))
+    for panel, (elevation, azimuth, title) in enumerate(((28, -62, "Perspective"), (90, -90, "Top view")), 1):
+        ax = fig.add_subplot(1, 2, panel, projection="3d")
+        ax.set_proj_type("ortho" if elevation == 90 else "persp")
+        ax.scatter(*to_plot(X[shown]), c=colors[shown] / 255, s=7, depthshade=False, linewidths=0)
+        for n, (image, (R, C)) in enumerate(sorted(poses.items())):
+            rim = corners @ R + C  # camera to world: R' x + C
+            for a, b in zip(rim, np.roll(rim, -1, axis=0)):
+                ax.plot(*to_plot([a, b]), color=cmap(n), lw=1.2)
+                ax.plot(*to_plot([C, a]), color=cmap(n), lw=1.2)
+            ax.plot([], [], color=cmap(n), label=f"Camera {image + 1}")
+        ax.set_box_aspect([np.ptp(axis) for axis in to_plot(everything)], zoom=1.5)
+        ax.view_init(elevation, azimuth)
+        ax.set_title(title)
+        ax.set_axis_off()
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=len(poses), frameon=False)
+    fig.subplots_adjust(left=0, right=1, top=0.95, bottom=0.06, wspace=0)
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def save_all(output_path, images, pairs, reconstruction, colors):
+    for (i, j), pair in pairs.items():
+        name = f"{i + 1}_{j + 1}.jpg"
+        draw_matches(images[i], images[j], pair.pts1, pair.pts2,
+                     os.path.join(output_path, f"feature_matches_{name}"))
+        draw_epipolar_lines(images[i], images[j], pair.pts1, pair.pts2, pair.F,
+                            os.path.join(output_path, f"epipolar_lines_{name}"))
+    r = reconstruction
+    for i, (R, C) in r.poses.items():
+        t = np.flatnonzero(r.active[:, i])
+        draw_reprojections(images[i], r.tracks.xy[t, i], r.X[t], r.K, R, C,
+                           os.path.join(output_path, f"reprojection_errors_{i + 1}.jpg"))
+    height, width = images[0].shape[:2]
+    plot_reconstruction(r.X[r.has_point], colors[r.has_point], r.poses, r.K, (width, height),
+                        os.path.join(output_path, "reconstruction.png"))

@@ -1,54 +1,31 @@
+"""Camera pose from 2D-3D correspondences."""
+import cv2
 import numpy as np
 from scipy.optimize import least_squares
-import cv2
-import logging
 
-def pnp_ransac(K, pts_2d, pts_3d, logger=None):
-    if logger is None:
-        logger = logging.getLogger(__name__)
+from src.geometry import project
 
-    # Convert to proper format for cv2.solvePnPRansac
-    pts_3d = pts_3d.astype(np.float64)
-    pts_2d = pts_2d.astype(np.float64)
 
-    dist_coeffs = np.zeros((4, 1))
-    success, rvec, tvec, inliers = cv2.solvePnPRansac(
-        pts_3d,
-        pts_2d,
-        K,
-        dist_coeffs,
-        flags=cv2.SOLVEPNP_ITERATIVE
-    )
+def pnp_ransac(K, pts_2d, pts_3d, threshold=4.0, iterations=5000):
+    """Returns (R, C, inlier indices), or None if no pose is found."""
+    if len(pts_3d) < 6:
+        return None
+    ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+        pts_3d.astype(float), pts_2d.astype(float), K, None, flags=cv2.SOLVEPNP_EPNP,
+        reprojectionError=threshold, iterationsCount=iterations, confidence=0.9999)
+    if not ok or inliers is None:
+        return None
+    R = cv2.Rodrigues(rvec)[0]
+    return R, (-R.T @ tvec).ravel(), inliers.ravel()
 
-    if success:
-        R, _ = cv2.Rodrigues(rvec)
-        C = -R.T @ tvec
-        logger.info(f"PnP RANSAC succeeded with {len(inliers)} inliers")
-        return R, C.flatten()
-    else:
-        logger.error("PnP RANSAC failed")
-        return None, None
 
-def non_linear_pnp(K, pts_2d, pts_3d, R_init, C_init):
-    X0 = np.hstack((cv2.Rodrigues(R_init)[0].flatten(), C_init))
+def non_linear_pnp(K, pts_2d, pts_3d, R, C):
+    """Minimize the reprojection error over the pose. Pass inliers only."""
+    x0 = np.hstack((cv2.Rodrigues(R)[0].ravel(), np.ravel(C)))
+    x = least_squares(pnp_residuals, x0, args=(K, pts_2d, pts_3d), x_scale="jac").x
+    return cv2.Rodrigues(x[:3])[0], x[3:]
 
-    res = least_squares(
-        pnp_reprojection_error,
-        X0,
-        args=(K, pts_2d, pts_3d),
-        method='lm'
-    )
 
-    rvec = res.x[:3]
-    C_opt = res.x[3:]
-    R_opt, _ = cv2.Rodrigues(rvec)
-    return R_opt, C_opt
-
-def pnp_reprojection_error(X, K, pts_2d, pts_3d):
-    rvec = X[:3]
-    tvec = X[3:]
-    R, _ = cv2.Rodrigues(rvec)
-    pts_proj = (K @ (R @ pts_3d.T + tvec.reshape(3, 1))).T
-    pts_proj = pts_proj[:, :2] / pts_proj[:, 2].reshape(-1, 1)
-    error = (pts_2d - pts_proj).flatten()
-    return error
+def pnp_residuals(params, K, pts_2d, pts_3d):
+    R = cv2.Rodrigues(params[:3])[0]
+    return (project(K, R, params[3:], pts_3d) - pts_2d).ravel()
