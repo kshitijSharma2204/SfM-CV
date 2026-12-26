@@ -1,78 +1,64 @@
+"""Triangulation of points seen by two or more cameras."""
 import numpy as np
-from scipy.optimize import least_squares
-import logging
 
-def linear_triangulation(K, C1, R1, C2, R2, pts1, pts2):
-    # Ensure C1 and C2 are column vectors
-    C1 = C1.reshape(3, 1)
-    C2 = C2.reshape(3, 1)
+from src.geometry import projection_matrix
 
-    I = np.identity(3)
 
-    assert C1.shape == (3, 1), f"C1 shape is {C1.shape}, expected (3, 1)"
-    assert C2.shape == (3, 1), f"C2 shape is {C2.shape}, expected (3, 1)"
+def triangulate_multiview(P, xy, visible):
+    """Linear (DLT) triangulation.
 
-    P1 = K @ R1 @ np.hstack((I, -C1))
-    P2 = K @ R2 @ np.hstack((I, -C2))
+    P is (M, 3, 4), xy (N, M, 2) and visible (N, M). Returns points (N, 3).
+    """
+    # Each view gives two rows, x P3 - P1 and y P3 - P2; hidden views give zeros.
+    A = xy[..., None] * P[None, :, 2:3, :] - P[None, :, :2, :]
+    A = A / np.linalg.norm(A, axis=-1, keepdims=True)
+    A = (A * visible[..., None, None]).reshape(len(xy), -1, 4)
+    X = np.linalg.svd(A, full_matrices=False)[2][:, -1]
+    w = np.where(np.abs(X[:, 3:]) < 1e-12, 1e-12, X[:, 3:])
+    return X[:, :3] / w
 
-    X = []
-    for i in range(len(pts1)):
-        x1 = pts1[i, 0]
-        y1 = pts1[i, 1]
-        x2 = pts2[i, 0]
-        y2 = pts2[i, 1]
 
-        A = np.array([
-            y1 * P1[2, :] - P1[1, :],
-            P1[0, :] - x1 * P1[2, :],
-            y2 * P2[2, :] - P2[1, :],
-            P2[0, :] - x2 * P2[2, :]
-        ])
+def linear_triangulation(K, R1, C1, R2, C2, pts1, pts2):
+    P = np.stack((projection_matrix(K, R1, C1), projection_matrix(K, R2, C2)))
+    xy = np.stack((pts1, pts2), axis=1)
+    return triangulate_multiview(P, xy, np.ones(xy.shape[:2], dtype=bool))
 
-        _, _, VT = np.linalg.svd(A)
-        X_i = VT[-1]
-        X.append(X_i / X_i[3])
 
-    return np.array(X)
+def _residuals(P, X, xy, visible):
+    x = np.einsum("mij,nj->nmi", P, np.column_stack((X, np.ones(len(X)))))
+    residuals = (x[..., :2] / x[..., 2:] - xy) * visible[..., None]
+    return residuals, x
 
-def non_linear_triangulation(K, pts1, pts2, X_initial, R1, C1, R2, C2):
-    # Ensure C1 and C2 are column vectors
-    C1 = C1.reshape(3, 1)
-    C2 = C2.reshape(3, 1)
 
-    I = np.identity(3)
-    P1 = K @ R1 @ np.hstack((I, -C1))
-    P2 = K @ R2 @ np.hstack((I, -C2))
+def refine_points(P, X, xy, visible, iterations=10):
+    """Minimize the reprojection error of every point (batched Levenberg-Marquardt)."""
+    X = X.copy()
+    damping = np.full(len(X), 1e-3)
+    r, x = _residuals(P, X, xy, visible)
+    cost = (r ** 2).sum((1, 2))
+    for _ in range(iterations):
+        z = x[..., 2, None, None]
+        J = (P[None, :, :2, :3] - (x[..., :2] / x[..., 2:])[..., None] * P[None, :, 2:3, :3]) / z
+        J = J * visible[..., None, None]
+        H = np.einsum("nmki,nmkj->nij", J, J)
+        g = np.einsum("nmki,nmk->ni", J, r)
+        diagonal = np.einsum("nii->ni", H)
+        H = H + np.einsum("ni,ij->nij", damping[:, None] * diagonal + 1e-12, np.eye(3))
+        candidate = X - np.linalg.solve(H, g[..., None])[..., 0]
+        r_new, x_new = _residuals(P, candidate, xy, visible)
+        cost_new = (r_new ** 2).sum((1, 2))
+        better = cost_new < cost
+        X[better], r[better], x[better] = candidate[better], r_new[better], x_new[better]
+        cost[better] = cost_new[better]
+        damping = np.where(better, damping / 10, damping * 10)
+    return X
 
-    if pts1.shape[0] != pts2.shape[0] or pts1.shape[0] != X_initial.shape[0]:
-        raise ValueError("Check point dimensions in non_linear_triangulation")
 
-    x3D_optimized = []
-    for i in range(len(X_initial)):
-        X0 = X_initial[i][:3]  # Initial guess for optimization
-
-        optimized_params = least_squares(
-            fun=reprojection_loss,
-            x0=X0,
-            method="trf",
-            args=[pts1[i], pts2[i], P1, P2],
-        )
-        X1 = optimized_params.x
-        X1_homogeneous = np.append(X1, 1)
-        x3D_optimized.append(X1_homogeneous)
-    return np.array(x3D_optimized)
-
-def reprojection_loss(X, pt1, pt2, P1, P2):
-    X_h = np.append(X, 1)
-
-    x_proj1 = P1 @ X_h
-    x_proj1 /= x_proj1[2]
-    u1, v1 = pt1
-    E1 = np.square(u1 - x_proj1[0]) + np.square(v1 - x_proj1[1])
-
-    x_proj2 = P2 @ X_h
-    x_proj2 /= x_proj2[2]
-    u2, v2 = pt2
-    E2 = np.square(u2 - x_proj2[0]) + np.square(v2 - x_proj2[1])
-
-    return E1 + E2
+def triangulation_angles(centers, X, visible):
+    """Largest angle in degrees between the rays from each point to its cameras."""
+    rays = centers[None] - X[:, None]
+    rays /= np.maximum(np.linalg.norm(rays, axis=-1, keepdims=True), 1e-12)
+    cosines = np.einsum("nai,nbi->nab", rays, rays)
+    both = visible[:, :, None] & visible[:, None, :]
+    cosines = np.where(both, cosines, 1.0).min(axis=(1, 2))
+    return np.degrees(np.arccos(np.clip(cosines, -1, 1)))
